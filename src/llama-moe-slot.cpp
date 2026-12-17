@@ -658,7 +658,25 @@ struct llama_moe_slot_runtime::impl {
         std::atomic<uint64_t> n_miss{0};
         std::atomic<uint64_t> n_bytes{0};
         std::atomic<int64_t>  pread_ns{0};
+        std::atomic<int64_t>  repack_ns{0};
     };
+
+    using kleidiai_repack_exp_fn_t = int (*)(struct ggml_tensor *, int64_t, const void *, size_t);
+    ggml_backend_buffer_type_t kleidiai_buft = nullptr;
+    kleidiai_repack_exp_fn_t   kleidiai_repack_exp = nullptr;
+
+    void init_kleidiai_hooks() {
+        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto * cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+        if (!cpu_reg) {
+            return;
+        }
+        using buft_fn_t = ggml_backend_buffer_type_t (*)(void);
+        auto * buft_fn = (buft_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_buffer_type");
+        kleidiai_buft = buft_fn ? buft_fn() : nullptr;
+        kleidiai_repack_exp = (kleidiai_repack_exp_fn_t) ggml_backend_reg_get_proc_address(
+                cpu_reg, "ggml_backend_cpu_kleidiai_repack_expert");
+    }
 
     /// 每层「下一步预测会用到的专家」列表，由上一层 arm() 写入、本层 process() 消费。
     /// 用途是**零 I/O 成本**地改进淘汰：预测会用的条目不该被换出去。
@@ -773,18 +791,32 @@ struct llama_moe_slot_runtime::impl {
         // packed layout and CPU-addressable slot tensors. Do not guess either, and do not silently fall
         // back to an upload path: private Metal buffers (non-unified memory) expose tensor->data as a
         // virtual address that is not writable from the CPU.
+        init_kleidiai_hooks();
+        bool any_kleidiai_slot = false;
         for (const auto & layer : layers) {
             if (layer.enabled && !layer.pack_ok) {
                 throw std::runtime_error(
                     "MoE experts layer is not packed; preadv loading requires gate/up/down contiguous per expert");
             }
             for (const auto & b : layer.bindings) {
+                const bool is_kleidiai = kleidiai_buft && b.tensor->buffer &&
+                    ggml_backend_buffer_get_type(b.tensor->buffer) == kleidiai_buft;
+                if (is_kleidiai) {
+                    any_kleidiai_slot = true;
+                    if (!kleidiai_repack_exp) {
+                        throw std::runtime_error("MoE slot tensor is CPU_KLEIDIAI but repack hook is missing");
+                    }
+                    continue;
+                }
                 if (!b.tensor->buffer || !ggml_backend_buffer_is_host_addressable(b.tensor->buffer)) {
                     throw std::runtime_error(format(
                         "MoE slot tensor '%s' is not CPU-addressable; preadv loading requires host-visible slots",
                         ggml_get_name(b.tensor)));
                 }
             }
+        }
+        if (any_kleidiai_slot) {
+            moe_log("kleidiai-slot-repack: on (LES slot misses repack into CPU_KLEIDIAI SME2 layout)");
         }
 
         moe_log("init pack=%s pack_layers=%d/%d bank=%d shared=%s experts=%d io_threads=%d stride0=%zu preadv=on park_window=%s",
@@ -1615,9 +1647,17 @@ struct llama_moe_slot_runtime::impl {
         }
         size_t nbytes = 0;
         size_t max_exp = 0;
+        bool need_kleidiai_repack = false;
         for (int i = 0; i < n; ++i) {
-            max_exp = std::max(max_exp, bindings[order[(size_t) i]].entry->bytes_per_expert);
+            const binding & b = bindings[order[(size_t) i]];
+            max_exp = std::max(max_exp, b.entry->bytes_per_expert);
+            if (kleidiai_buft && b.tensor->buffer &&
+                ggml_backend_buffer_get_type(b.tensor->buffer) == kleidiai_buft) {
+                need_kleidiai_repack = true;
+            }
         }
+        thread_local std::vector<uint8_t> raw_stage;
+        size_t stage_offsets[8] = {};
         if (mode == 1) {
             // dummy：读进一块常驻 scratch（不碰 GPU 缓冲区）。同样是真读盘，
             // 所以 I/O 量与正常模式一致，差别只有「数据落到哪里」。
@@ -1630,6 +1670,20 @@ struct llama_moe_slot_runtime::impl {
                 iov[i].iov_base = scratch.data();
                 iov[i].iov_len  = b.entry->bytes_per_expert;
                 nbytes += b.entry->bytes_per_expert;
+            }
+        } else if (need_kleidiai_repack) {
+            for (int i = 0; i < n; ++i) {
+                const binding & b = bindings[order[(size_t) i]];
+                stage_offsets[i] = nbytes;
+                nbytes += b.entry->bytes_per_expert;
+            }
+            if (raw_stage.size() < nbytes) {
+                raw_stage.resize(nbytes);
+            }
+            for (int i = 0; i < n; ++i) {
+                const binding & b = bindings[order[(size_t) i]];
+                iov[i].iov_base = raw_stage.data() + stage_offsets[i];
+                iov[i].iov_len  = b.entry->bytes_per_expert;
             }
         } else {
             for (int i = 0; i < n; ++i) {
@@ -1661,7 +1715,27 @@ struct llama_moe_slot_runtime::impl {
 
         const int64_t t0 = now_ns();
         readv_span(fd, offset, iov, n);
-        const int64_t dt = now_ns() - t0;
+        const int64_t t1 = now_ns();
+        const int64_t dt = t1 - t0;
+        if (mode == 0 && need_kleidiai_repack) {
+            for (int i = 0; i < n; ++i) {
+                const binding & b = bindings[order[(size_t) i]];
+                const uint8_t * src_ptr = raw_stage.data() + stage_offsets[i];
+                if (kleidiai_buft && b.tensor->buffer &&
+                    ggml_backend_buffer_get_type(b.tensor->buffer) == kleidiai_buft) {
+                    const int rc = kleidiai_repack_exp(b.tensor, slot, src_ptr, b.entry->bytes_per_expert);
+                    if (rc != 0) {
+                        throw std::runtime_error(format(
+                            "KleidiAI LES slot repack failed for '%s' slot=%d (rc=%d)",
+                            ggml_get_name(b.tensor), (int) slot, rc));
+                    }
+                } else {
+                    memcpy((uint8_t *) b.tensor->data + (size_t) slot * b.entry->bytes_per_expert,
+                           src_ptr, b.entry->bytes_per_expert);
+                }
+            }
+            stats.repack_ns.fetch_add(now_ns() - t1, std::memory_order_relaxed);
+        }
         stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
         stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
         stats.n_miss.fetch_add(1, std::memory_order_relaxed);
@@ -2068,12 +2142,14 @@ struct llama_moe_slot_runtime::impl {
             return;
         }
         const int64_t pread_ns = stats.pread_ns.load(std::memory_order_relaxed);
+        const int64_t repack_ns = stats.repack_ns.load(std::memory_order_relaxed);
         const uint64_t bytes = stats.n_bytes.load(std::memory_order_relaxed);
-        moe_log("total[%s]: miss=%llu bytes=%.1f MiB pread=%.0fms",
+        moe_log("total[%s]: miss=%llu bytes=%.1f MiB pread=%.0fms repack=%.0fms",
             tag,
             (unsigned long long) miss,
             mib_of((size_t) bytes),
-            pread_ns / 1e6);
+            pread_ns / 1e6,
+            repack_ns / 1e6);
     }
 
     const llama_model & model;
