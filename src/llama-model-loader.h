@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -263,6 +264,31 @@ struct llama_model_loader {
         size_t bytes_per_expert);
 
     struct ggml_tensor * create_tensor_as_view(struct ggml_context * ctx, struct ggml_tensor * base, const std::string & name, const std::initializer_list<int64_t> & ne, size_t offset, bool required = true);
+
+    struct packed_kleidiai_recipe {
+        struct ggml_tensor  * tensor;
+        struct ggml_context * ctx;
+        bool                  is_kleidiai;
+        std::string           carrier_name;
+        size_t                offset_in_expert;
+        size_t                expert_stride;
+        size_t                bytes_per_expert;
+    };
+    std::vector<packed_kleidiai_recipe> packed_kleidiai_recipes;
+    std::set<std::string>               packed_kleidiai_carriers;
+    std::map<std::string, size_t>       packed_carrier_pending;
+
+    struct ggml_tensor * create_packed_expert_kleidiai(
+        const llama_hparams & hparams,
+        ggml_backend_buffer_type_t target_buft,
+        bool is_kleidiai,
+        const std::string & name,
+        enum ggml_type type,
+        const std::initializer_list<int64_t> & ne,
+        const std::string & carrier_name,
+        size_t offset_in_expert,
+        size_t expert_stride,
+        size_t bytes_per_expert);
 
     /// LES layout without a slot bank: create the carrier tensor `name` (a file tensor) as an
     /// ordinary weight, so it is mapped and loaded with the rest of the file. Its buffer type is

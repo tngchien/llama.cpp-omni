@@ -1876,6 +1876,31 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
         ? nullptr
         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
 
+    // When CPU_KLEIDIAI has an active SME/SME2 kernel for `type`, allocate the LES slot tensor
+    // on CPU_KLEIDIAI so slot misses repack directly into SME2 RHS layout (unless disabled via env).
+    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        static const bool les_kleidiai_disabled = [] {
+            const char * s = std::getenv("LLAMA_MOE_LES_KLEIDIAI");
+            return s && s[0] == '0' && s[1] == '\0';
+        }();
+        if (!les_kleidiai_disabled) {
+            auto * cpu_reg = ggml_backend_dev_backend_reg(dev);
+            using kleidiai_buft_fn_t = ggml_backend_buffer_type_t (*)(void);
+            using kleidiai_has_sme_fn_t = bool (*)(enum ggml_type);
+            using kleidiai_stride_fn_t = size_t (*)(enum ggml_type, int64_t, int64_t);
+            auto * buft_fn = cpu_reg ? (kleidiai_buft_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_buffer_type") : nullptr;
+            auto * has_sme_fn = cpu_reg ? (kleidiai_has_sme_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_has_sme_kernel") : nullptr;
+            auto * stride_fn = cpu_reg ? (kleidiai_stride_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_expert_stride") : nullptr;
+            if (buft_fn && has_sme_fn && stride_fn && has_sme_fn(type) && ne.size() >= 2 &&
+                stride_fn(type, ne.begin()[0], ne.begin()[1]) > 0) {
+                ggml_backend_buffer_type_t kbuft = buft_fn();
+                if (kbuft) {
+                    return ml.create_tensor_alloc(hparams, kbuft, tn.str(), ne, type);
+                }
+            }
+        }
+    }
+
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
     if (it == pimpl->alloc_only_buft.end()) {
         throw std::runtime_error(format(
@@ -2239,12 +2264,25 @@ bool llama_model::moe_expert_predictor_enabled() const {
 
 ggml_backend_buffer_type_t llama_model::moe_expert_predictor_buft() const {
     // The _prev weights are optional; the plain predictor weights are not.
+    // Always return the device's plain default buffer type (not an extra weight-only buft like
+    // CPU_KLEIDIAI) because the caller allocates mutable state tensors updated via SET_ROWS.
+    auto plain_buft_of = [](ggml_backend_buffer_t buf) -> ggml_backend_buffer_type_t {
+        if (!buf) {
+            return nullptr;
+        }
+        ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(buf);
+        ggml_backend_dev_t dev = bt ? ggml_backend_buft_get_device(bt) : nullptr;
+        if (dev) {
+            return ggml_backend_dev_buffer_type(dev);
+        }
+        return bt;
+    };
     for (uint32_t il = hparams.n_layer_dense_lead; il < hparams.n_layer; ++il) {
         if (layers[il].ffn_gate_inp_pred_prev) {
-            return ggml_backend_buffer_get_type(layers[il].ffn_gate_inp_pred_prev->buffer);
+            return plain_buft_of(layers[il].ffn_gate_inp_pred_prev->buffer);
         }
         if (layers[il].ffn_gate_inp_pred) {
-            return ggml_backend_buffer_get_type(layers[il].ffn_gate_inp_pred->buffer);
+            return plain_buft_of(layers[il].ffn_gate_inp_pred->buffer);
         }
     }
     return nullptr;
@@ -2375,6 +2413,52 @@ const llama_moe_experts_entry * llama_model::moe_packed_entry(const char * tenso
 ggml_tensor * llama_model_base::create_packed_expert_view(llama_model_loader & ml, const LLM_TN_IMPL & tn,
         const std::initializer_list<int64_t> & ne, const llama_moe_experts_entry & entry) {
     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
+
+    // When CPU_KLEIDIAI has an active SME/SME2 kernel for `entry.type`, unpack & repack the routed
+    // expert tensor directly into CPU_KLEIDIAI so 3D MUL_MAT_ID hits SME2 micro-kernels.
+    static const bool no_kleidiai_unpack = [] {
+        const char * s = std::getenv("LLAMA_MOE_NO_KLEIDIAI_UNPACK");
+        return s && *s && *s != '0';
+    }();
+    if (!no_kleidiai_unpack && buft_list_layer) {
+        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto * cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+        using kleidiai_buft_fn_t = ggml_backend_buffer_type_t (*)(void);
+        using kleidiai_has_sme_fn_t = bool (*)(enum ggml_type);
+        using kleidiai_stride_fn_t = size_t (*)(enum ggml_type, int64_t, int64_t);
+        auto * buft_fn = cpu_reg ? (kleidiai_buft_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_buffer_type") : nullptr;
+        auto * repack_buft_fn = cpu_reg ? (kleidiai_buft_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_repack_buffer_type") : nullptr;
+        auto * has_sme_fn = cpu_reg ? (kleidiai_has_sme_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_has_sme_kernel") : nullptr;
+        auto * stride_fn = cpu_reg ? (kleidiai_stride_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_expert_stride") : nullptr;
+        ggml_backend_buffer_type_t kbuft = buft_fn ? buft_fn() : nullptr;
+        ggml_backend_buffer_type_t rbuft = repack_buft_fn ? repack_buft_fn() : nullptr;
+        if (kbuft && has_sme_fn && stride_fn && ne.size() == 3) {
+            bool layer_has_kbuft = false;
+            for (const auto & item : *buft_list_layer) {
+                if (item.second == kbuft) {
+                    layer_has_kbuft = true;
+                    break;
+                }
+            }
+            if (layer_has_kbuft && has_sme_fn(entry.type) && stride_fn(entry.type, ne.begin()[0], ne.begin()[1]) > 0) {
+                return ml.create_packed_expert_kleidiai(
+                        hparams, kbuft, /*is_kleidiai=*/true, tn.str(), entry.type, ne,
+                        entry.packed_tensor_name, entry.offset_in_expert,
+                        entry.expert_stride, entry.bytes_per_expert);
+            }
+            // When Q4_K experts are unpacked to CPU_KLEIDIAI while Q6_K is routed to compact
+            // CPU_REPACK (e.g. GGML_KLEIDIAI_Q6K=0), unpack Q6_K into CPU_REPACK so the raw
+            // LCO carrier is still fully unmapped without double-mapping RAM.
+            if (layer_has_kbuft && has_sme_fn(GGML_TYPE_Q4_K) && entry.type == GGML_TYPE_Q6_K) {
+                ggml_backend_buffer_type_t target = rbuft ? rbuft : ggml_backend_cpu_buffer_type();
+                return ml.create_packed_expert_kleidiai(
+                        hparams, target, /*is_kleidiai=*/false, tn.str(), entry.type, ne,
+                        entry.packed_tensor_name, entry.offset_in_expert,
+                        entry.expert_stride, entry.bytes_per_expert);
+            }
+        }
+    }
+
     ggml_tensor * carrier = ml.create_packed_carrier(hparams, buft_list_layer, entry.packed_tensor_name, entry.type, ne);
     if (ggml_nbytes(carrier) != entry.expert_stride * (size_t) entry.expert_count) {
         throw std::runtime_error(format("expert carrier '%s' size does not match its layout", entry.packed_tensor_name.c_str()));

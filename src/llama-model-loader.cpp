@@ -7,11 +7,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <regex>
+#include <thread>
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1476,11 +1478,40 @@ ggml_tensor * llama_model_loader::window_expert_slot_tensor(
     if (slot_offset < 0 || n_slots <= 0 || bytes_per_expert == 0) {
         throw std::runtime_error("invalid expert window range");
     }
-    if ((size_t) (slot_offset + n_slots) * bytes_per_expert > ggml_nbytes(base)) {
+    // Check if `base` resides on CPU_KLEIDIAI; if so, slot byte stride is KleidiAI's packed expert stride.
+    size_t slot_stride = bytes_per_expert;
+    size_t base_total_bytes = ggml_nbytes(base);
+    {
+        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto * cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+        using kleidiai_buft_fn_t = ggml_backend_buffer_type_t (*)(void);
+        using kleidiai_stride_fn_t = size_t (*)(enum ggml_type, int64_t, int64_t);
+        auto * buft_fn = cpu_reg
+            ? (kleidiai_buft_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_buffer_type")
+            : nullptr;
+        auto * stride_fn = cpu_reg
+            ? (kleidiai_stride_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_expert_stride")
+            : nullptr;
+        ggml_backend_buffer_type_t kleidiai_buft = buft_fn ? buft_fn() : nullptr;
+        if (kleidiai_buft && stride_fn) {
+            for (const auto & kv : ctx_map) {
+                if (kv.second.get() == expert_ctx && kv.first == kleidiai_buft) {
+                    const size_t ks = stride_fn(base->type, base->ne[0], base->ne[1]);
+                    if (ks > 0) {
+                        slot_stride = ks;
+                        base_total_bytes = ks * (size_t) base->ne[2];
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if ((size_t) (slot_offset + n_slots) * slot_stride > base_total_bytes) {
         throw std::runtime_error(format(
             "expert window '%s' [%lld, %lld) exceeds base '%s' (%zu bytes)",
             name, (long long) slot_offset, (long long) (slot_offset + n_slots),
-            ggml_get_name(base), ggml_nbytes(base)));
+            ggml_get_name(base), base_total_bytes));
     }
 
     // 新建 metadata，然后做成 base 上的一段 view。
@@ -1492,7 +1523,7 @@ ggml_tensor * llama_model_loader::window_expert_slot_tensor(
     result->nb[2]   = base->nb[2];
     result->nb[3]   = base->nb[2] * n_slots;
     result->view_src  = base;
-    result->view_offs = (size_t) slot_offset * bytes_per_expert;
+    result->view_offs = (size_t) slot_offset * slot_stride;
     result->data      = nullptr;
     return result;
 }
@@ -1546,6 +1577,46 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
+ggml_tensor * llama_model_loader::create_packed_expert_kleidiai(
+        const llama_hparams & hparams,
+        ggml_backend_buffer_type_t target_buft,
+        bool is_kleidiai,
+        const std::string & name,
+        ggml_type type,
+        const std::initializer_list<int64_t> & ne,
+        const std::string & carrier_name,
+        size_t offset_in_expert,
+        size_t expert_stride,
+        size_t bytes_per_expert) {
+    ggml_tensor * meta = require_tensor_meta(carrier_name);
+    if (meta->type != GGML_TYPE_I8) {
+        throw std::runtime_error(format("expert carrier '%s' is %s, expected i8", carrier_name.c_str(), ggml_type_name(meta->type)));
+    }
+    ggml_context * ctx = ctx_for_buft(hparams, target_buft);
+    last_create_ctx = ctx;
+
+    ggml_tensor * tensor = ggml_new_tensor(ctx, type, (int) ne.size(), ne.begin());
+    ggml_set_name(tensor, name.c_str());
+
+    // Count the underlying GGUF carrier tensor exactly once toward n_from_file.
+    n_created++;
+    if (!packed_kleidiai_carriers.insert(carrier_name).second) {
+        n_created_synthesized++;
+    }
+
+    packed_kleidiai_recipes.push_back({
+        tensor,
+        ctx,
+        is_kleidiai,
+        carrier_name,
+        offset_in_expert,
+        expert_stride,
+        bytes_per_expert,
+    });
+    packed_carrier_pending[carrier_name] += 1;
+    return tensor;
+}
+
 ggml_tensor * llama_model_loader::create_packed_carrier(
         const llama_hparams & hparams, const buft_list_t * buft_list_layer, const std::string & name,
         ggml_type expert_type, const std::initializer_list<int64_t> & expert_ne) {
@@ -1597,6 +1668,10 @@ ggml_tensor * llama_model_loader::create_packed_carrier(
             plain_buft = true;
             break;
         }
+    }
+    if (!plain_buft && buft_dev) {
+        buft = ggml_backend_dev_buffer_type(buft_dev);
+        plain_buft = buft != nullptr;
     }
     if (!plain_buft) {
         throw std::runtime_error(format(
@@ -1985,6 +2060,130 @@ bool llama_model_loader::load_all_data(
         }
 
         size_done += n_size;
+    }
+
+    // Unpack & repack any LCO packed-carrier routed experts targeting CPU_KLEIDIAI in this ctx,
+    // immediately unmapping each carrier's raw mmap pages to keep peak RAM bounded.
+    if (!packed_kleidiai_recipes.empty()) {
+        std::map<std::string, std::vector<const packed_kleidiai_recipe *>> by_carrier;
+        for (const auto & r : packed_kleidiai_recipes) {
+            if (r.ctx == ctx) {
+                by_carrier[r.carrier_name].push_back(&r);
+            }
+        }
+        if (!by_carrier.empty()) {
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            auto * cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+            using repack_exp_fn_t = int (*)(struct ggml_tensor *, int64_t, const void *, size_t);
+            auto * repack_exp_fn = cpu_reg
+                ? (repack_exp_fn_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_kleidiai_repack_expert")
+                : nullptr;
+            if (!repack_exp_fn) {
+                throw std::runtime_error("ggml_backend_cpu_kleidiai_repack_expert proc address unavailable");
+            }
+
+            const unsigned hw = std::thread::hardware_concurrency();
+            const size_t n_workers = std::max<size_t>(1, std::min<size_t>(8, hw ? hw : 4));
+
+            for (const auto & kv : by_carrier) {
+                const std::string & carrier_name = kv.first;
+                const auto & recipes = kv.second;
+                const auto & weight = require_weight(carrier_name.c_str());
+                const auto * meta = require_tensor_meta(carrier_name);
+                const size_t carrier_size = ggml_nbytes(meta);
+
+                if (progress_callback) {
+                    if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
+                }
+
+                const int64_t n_exp = recipes.front()->tensor->ne[2];
+                const uint8_t * carrier_data = nullptr;
+                std::vector<uint8_t> carrier_buf;
+
+                if (use_mmap) {
+                    const auto & mapping = mappings.at(weight.idx);
+                    carrier_data = (const uint8_t *) mapping->addr() + weight.offs;
+                } else {
+                    const auto & file = files.at(weight.idx);
+                    carrier_buf.resize(carrier_size);
+                    file->seek(weight.offs, SEEK_SET);
+                    file->read_raw(carrier_buf.data(), carrier_size);
+                    carrier_data = carrier_buf.data();
+                }
+
+                std::vector<const packed_kleidiai_recipe *> kai_recipes;
+                std::vector<const packed_kleidiai_recipe *> generic_recipes;
+                for (const auto * r : recipes) {
+                    if (r->is_kleidiai) {
+                        kai_recipes.push_back(r);
+                    } else {
+                        generic_recipes.push_back(r);
+                    }
+                }
+
+                if (!kai_recipes.empty()) {
+                    std::atomic<int64_t> next_exp{0};
+                    std::atomic<int> first_err{0};
+                    auto worker_fn = [&]() {
+                        for (;;) {
+                            const int64_t e = next_exp.fetch_add(1, std::memory_order_relaxed);
+                            if (e >= n_exp || first_err.load(std::memory_order_relaxed) != 0) {
+                                break;
+                            }
+                            for (const auto * r : kai_recipes) {
+                                const uint8_t * src_ptr = carrier_data + (size_t) e * r->expert_stride + r->offset_in_expert;
+                                const int rc = repack_exp_fn(r->tensor, e, src_ptr, r->bytes_per_expert);
+                                if (rc != 0) {
+                                    first_err.store(rc, std::memory_order_relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    if (n_workers <= 1 || n_exp <= 1) {
+                        worker_fn();
+                    } else {
+                        std::vector<std::thread> threads;
+                        threads.reserve(n_workers);
+                        for (size_t t = 0; t < n_workers; ++t) {
+                            threads.emplace_back(worker_fn);
+                        }
+                        for (auto & th : threads) {
+                            th.join();
+                        }
+                    }
+
+                    if (first_err.load() != 0) {
+                        throw std::runtime_error(format("failed to repack LCO carrier '%s' into CPU_KLEIDIAI (rc=%d)",
+                                                        carrier_name.c_str(), first_err.load()));
+                    }
+                }
+
+                for (const auto * r : generic_recipes) {
+                    const size_t total_bytes = (size_t) n_exp * r->bytes_per_expert;
+                    std::vector<uint8_t> tmp(total_bytes);
+                    for (int64_t e = 0; e < n_exp; ++e) {
+                        const uint8_t * src_ptr = carrier_data + (size_t) e * r->expert_stride + r->offset_in_expert;
+                        memcpy(tmp.data() + (size_t) e * r->bytes_per_expert, src_ptr, r->bytes_per_expert);
+                    }
+                    ggml_backend_tensor_set(r->tensor, tmp.data(), 0, total_bytes);
+                }
+
+                auto it_pend = packed_carrier_pending.find(carrier_name);
+                if (it_pend != packed_carrier_pending.end()) {
+                    it_pend->second = (it_pend->second > recipes.size()) ? (it_pend->second - recipes.size()) : 0;
+                    if (it_pend->second == 0) {
+                        if (use_mmap && !check_tensors) {
+                            mappings.at(weight.idx)->unmap_fragment(weight.offs, weight.offs + carrier_size);
+                        }
+                        size_done += carrier_size;
+                    }
+                }
+            }
+        }
     }
 
     // free temporary resources used for async uploads
