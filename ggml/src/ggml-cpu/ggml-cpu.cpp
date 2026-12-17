@@ -649,6 +649,28 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
 }
 
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#ifdef GGML_USE_CPU_KLEIDIAI
+    if (strcmp(name, "ggml_backend_cpu_kleidiai_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_kleidiai_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cpu_kleidiai_expert_stride") == 0) {
+        return (void *)ggml_backend_cpu_kleidiai_expert_stride;
+    }
+    if (strcmp(name, "ggml_backend_cpu_kleidiai_repack_expert") == 0) {
+        return (void *)ggml_backend_cpu_kleidiai_repack_expert;
+    }
+    if (strcmp(name, "ggml_backend_cpu_kleidiai_has_sme_kernel") == 0) {
+        return (void *)ggml_backend_cpu_kleidiai_has_sme_kernel;
+    }
+    if (strcmp(name, "ggml_backend_cpu_kleidiai_diag_snapshot") == 0) {
+        return (void *)ggml_backend_cpu_kleidiai_diag_snapshot;
+    }
+#endif
+#ifdef GGML_USE_CPU_REPACK
+    if (strcmp(name, "ggml_backend_cpu_repack_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_repack_buffer_type;
+    }
+#endif
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;
