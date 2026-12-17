@@ -69,6 +69,7 @@ struct cli_context {
         defaults.n_keep      = params.n_keep;
         defaults.n_predict   = params.n_predict;
         defaults.antiprompt  = params.antiprompt;
+        defaults.cache_prompt = params.cache_prompt;
 
         defaults.stream = true; // make sure we always use streaming mode
         defaults.timings_per_token = true; // in order to get timings even when we cancel mid-way
@@ -632,7 +633,19 @@ int llama_cli(int argc, char ** argv) {
         if (params.show_timings) {
             console::set_display(DISPLAY_TYPE_INFO);
             console::log("\n");
-            console::log("[ Prompt: %.1f t/s | Generation: %.1f t/s ]\n", timings.prompt_per_second, timings.predicted_per_second);
+            if (timings.draft_n > 0) {
+                console::log(
+                    "[ Prompt: %.2f t/s (%d tok, %.2f ms) | Generation: %.2f t/s (%d tok, %.2f ms) | Draft: %d/%d (%.1f%%) ]\n",
+                    timings.prompt_per_second, timings.prompt_n, timings.prompt_ms,
+                    timings.predicted_per_second, timings.predicted_n, timings.predicted_ms,
+                    timings.draft_n_accepted, timings.draft_n,
+                    100.0 * timings.draft_n_accepted / timings.draft_n);
+            } else {
+                console::log(
+                    "[ Prompt: %.2f t/s (%d tok, %.2f ms) | Generation: %.2f t/s (%d tok, %.2f ms) ]\n",
+                    timings.prompt_per_second, timings.prompt_n, timings.prompt_ms,
+                    timings.predicted_per_second, timings.predicted_n, timings.predicted_ms);
+            }
             console::set_display(DISPLAY_TYPE_RESET);
         }
 
